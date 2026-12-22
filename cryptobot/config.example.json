@@ -1,9 +1,7 @@
 {
-  "symbols": ["APT-USD", "PAXG-USD"],
-  "interval_minutes": 60,
-  "start_balance": 5000,
+  "symbols": ["BTC-USD", "BNB-USD", "DOGE-USD", "TRX-USD", "SUI-USD", "PAXG-USD"],
   "risk_per_trade": 35,
-  "reward_ratio": 2,
+  "max_open_risk": 105,
   "day_timezone": "UTC",
   "notify_url": ""
 }

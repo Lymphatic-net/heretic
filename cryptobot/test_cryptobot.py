@@ -3,7 +3,6 @@
 import json
 import random
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -11,30 +10,34 @@ from unittest.mock import patch
 
 from .backtest import build_timeline, replay
 from .config import Config
-from .engine import Engine, State
-from .feeds import Bar
+from .engine import Engine, Position, State
+from .feeds import HOUR, Bar
+from .news import Calendar, Event, parse
 from .paper import PaperTrader
-from .strategy import Signal, signal_at
+from .strategy import Signal, signals
 
-HOUR = 3600
-DAY0 = 1_750_032_000 // 86400 * 86400
+DAY0 = 1_750_032_000 // 86400 * 86400  # midnight UTC
 FREE: dict[str, Any] = {"fee_pct": 0.0, "slippage_pct": 0.0}
+LONG = Signal(1, 100, 98)
 
 
 def bar(hour, open_, high, low, close):
     return Bar(DAY0 + hour * HOUR, open_, high, low, close)
 
 
+def flat(hour, price=99.0):
+    return bar(hour, price, price, price, price)
+
+
 def step(engine, b, signal=None, symbol="X-USD"):
-    return engine.step(b.ts, {symbol: b}, {symbol: signal})
+    return engine.step(b.ts, {symbol: b}, {symbol: signal}).get(symbol)
 
 
-def walk(count, seed, end=None):
+def walk(count, seed, first=DAY0):
     rng = random.Random(seed)
-    first = DAY0 if end is None else end - count * HOUR
     price, bars = 100.0, []
     for i in range(count):
-        close = price * (1 + rng.gauss(0, 0.01))
+        close = price * (1 + rng.gauss(0, 0.008))
         high = max(price, close) * (1 + abs(rng.gauss(0, 0.004)))
         low = min(price, close) * (1 - abs(rng.gauss(0, 0.004)))
         bars.append(Bar(first + i * HOUR, price, high, low, close))
@@ -43,130 +46,207 @@ def walk(count, seed, end=None):
 
 
 class EngineTests(unittest.TestCase):
-    def open_long(self, **overrides):
+    def armed(self, signal=LONG, start=0, symbol="X-USD", **overrides):
         engine = Engine(Config(**{**FREE, **overrides}))
-        (order,) = step(engine, bar(0, 100, 100, 100, 100), Signal(1, 98))
-        return engine, order
+        step(engine, flat(start), signal, symbol)
+        return engine
 
-    def test_size_and_target(self):
-        _, order = self.open_long()
-        self.assertAlmostEqual(order.qty, 17.5)
-        self.assertAlmostEqual(order.target, 104)
+    def test_long_enters_at_level_with_rule_size_and_target(self):
+        pos = step(self.armed(), bar(1, 99, 101, 98.5, 100.5))
+        self.assertEqual((pos.entry, pos.target, pos.qty), (100, 104, 17.5))
 
-    def test_short_target(self):
-        engine = Engine(Config(**FREE))
-        (order,) = step(engine, bar(0, 100, 100, 100, 100), Signal(-1, 102))
-        self.assertAlmostEqual(order.target, 96)
-        step(engine, bar(1, 100, 100, 95, 97))
+    def test_no_entry_until_level_trades(self):
+        self.assertIsNone(step(self.armed(), bar(1, 99, 100, 98.5, 99)))
+
+    def test_open_beyond_level_enters_at_open(self):
+        pos = step(self.armed(), bar(1, 101, 102, 100.5, 101))
+        self.assertEqual(pos.entry, 101)
+        self.assertAlmostEqual(pos.qty, 35 / 3)
+
+    def test_short_hits_target(self):
+        engine = self.armed(Signal(-1, 98, 100))
+        pos = step(engine, bar(1, 99, 99, 97, 97.5))
+        self.assertEqual((pos.entry, pos.target), (98, 94))
+        step(engine, bar(2, 97.5, 98, 93, 94))
         self.assertAlmostEqual(engine.state.trades[0].pnl, 70)
 
-    def test_stop_loses_exactly_risk_with_costs(self):
-        engine, _ = self.open_long(fee_pct=0.02, slippage_pct=0.05)
-        step(engine, bar(1, 100, 100, 97, 99))
+    def test_stop_assumed_first(self):
+        engine = self.armed()
+        step(engine, bar(1, 99, 110, 97, 105))
         self.assertAlmostEqual(engine.state.trades[0].pnl, -35)
 
-    def test_stop_assumed_first_when_both_hit(self):
-        engine, _ = self.open_long()
-        step(engine, bar(1, 100, 110, 90, 100))
-        self.assertEqual(engine.state.trades[0].reason, "stop")
-
     def test_gap_through_stop_fills_at_open(self):
-        engine, _ = self.open_long()
-        step(engine, bar(1, 100, 101, 99, 100))
+        engine = self.armed()
+        step(engine, bar(1, 99, 101, 99, 100))
         step(engine, bar(2, 95, 96, 94, 95))
-        self.assertAlmostEqual(engine.state.trades[0].exit, 95)
+        self.assertEqual(engine.state.trades[0].exit, 95)
 
-    def test_worse_fill_shrinks_size(self):
-        engine, _ = self.open_long()
-        step(engine, bar(1, 101, 102, 100, 101))
-        self.assertAlmostEqual(engine.state.positions["X-USD"].qty, 35 / 3)
+    def test_costs_come_on_top_of_risk(self):
+        engine = self.armed(fee_pct=0.02, slippage_pct=0.05)
+        step(engine, bar(1, 99, 101, 97, 99))
+        self.assertAlmostEqual(engine.state.trades[0].pnl, -35 - 17.5 * 198 * 0.0007)
 
-    def test_leverage_cap(self):
-        _, order = self.open_long(leverage=0.1)
-        self.assertAlmostEqual(order.qty, 5)
+    def test_tight_stops_skipped(self):
+        coin = self.armed(Signal(1, 100, 99.31))
+        self.assertEqual(step(coin, bar(1, 99.5, 101, 99.4, 100)), "stop too tight")
+        for stop, ok in ((99.5, True), (99.6, False)):
+            gold = self.armed(Signal(1, 100, stop), start=13, symbol="PAXG-USD")
+            result = step(gold, bar(14, 99.7, 100.1, 99.7, 100), symbol="PAXG-USD")
+            self.assertEqual(isinstance(result, Position), ok)
+
+    def test_gold_hours_are_6_to_14_phoenix(self):
+        # Phoenix is UTC-7 all year, so the window is 13:00 to 21:00 UTC.
+        for hour, ok in ((12, False), (13, True), (20, True), (21, False)):
+            engine = self.armed(start=hour - 1, symbol="PAXG-USD")
+            result = step(engine, bar(hour, 99, 101, 99, 100), symbol="PAXG-USD")
+            self.assertEqual(isinstance(result, Position), ok, hour)
 
     def test_closed_at_day_end(self):
-        engine, _ = self.open_long()
+        engine = self.armed()
         for hour in range(1, 24):
             step(engine, bar(hour, 100, 101, 99, 100.5))
         self.assertEqual(engine.state.trades[0].reason, "day end")
         self.assertEqual(engine.state.positions, {})
 
     def test_two_losses_stop_the_day_only(self):
-        engine, _ = self.open_long()
-        step(engine, bar(1, 100, 100, 97, 100), Signal(1, 98))
-        step(engine, bar(2, 100, 100, 97, 100))
-        self.assertEqual(engine.state.losses_today, 2)
-        self.assertEqual(step(engine, bar(3, 100, 100, 100, 100), Signal(1, 98)), [])
-        self.assertEqual(
-            len(step(engine, bar(24, 100, 100, 100, 100), Signal(1, 98))), 1
-        )
+        engine = self.armed(max_entries_per_symbol=0)
+        lose = (99, 101, 97, 99)
+        step(engine, bar(1, *lose), LONG)
+        step(engine, bar(2, *lose), LONG)
+        self.assertEqual(step(engine, bar(3, *lose)), "daily stop")
+        step(engine, flat(23), LONG)
+        self.assertIsInstance(step(engine, bar(24, *lose)), Position)
 
-    def test_open_risk_cap(self):
+    def test_one_entry_per_symbol_per_day(self):
+        engine = self.armed()
+        step(engine, bar(1, 99, 101, 97, 99), LONG)
+        self.assertEqual(step(engine, bar(2, 99, 101, 99, 99)), "already traded today")
+
+    def test_three_trades_open_at_most(self):
         engine = Engine(Config(**FREE))
-        names = ["A-USD", "B-USD", "C-USD"]
-        b = bar(0, 100, 100, 100, 100)
-        orders = engine.step(
-            b.ts, dict.fromkeys(names, b), dict.fromkeys(names, Signal(1, 98))
-        )
-        self.assertEqual(len(orders), 2)
+        names = [f"{x}-USD" for x in "ABCD"]
+        engine.step(DAY0, dict.fromkeys(names, flat(0)), dict.fromkeys(names, LONG))
+        b = bar(1, 99, 101, 99, 100)
+        results = engine.step(b.ts, dict.fromkeys(names, b), {})
+        self.assertEqual(results["D-USD"], "open risk cap")
+        self.assertAlmostEqual(engine.open_risk(), 105)
 
-    def test_no_late_entries(self):
-        engine = Engine(Config(**FREE))
-        self.assertEqual(step(engine, bar(20, 100, 100, 100, 100), Signal(1, 98)), [])
-
-    def test_drawdown_floor_blocks_entries(self):
-        engine = Engine(Config(**FREE), State(balance=4730))
-        self.assertEqual(step(engine, bar(0, 100, 100, 100, 100), Signal(1, 98)), [])
-
-    def test_target_stops_trading(self):
-        engine, _ = self.open_long(target_pct=1.0)
-        self.assertEqual(step(engine, bar(1, 100, 105, 100, 104), Signal(1, 100)), [])
-        self.assertEqual(engine.state.outcome, "target")
+    def test_loss_limit_blocks_entry(self):
+        engine = Engine(Config(**FREE), State(balance=4734))
+        step(engine, flat(0), LONG)
+        self.assertNotIsInstance(step(engine, bar(1, 99, 101, 99, 100)), Position)
 
     def test_random_market_never_breaks_rules(self):
-        cfg = Config(symbols=["A-USD", "B-USD"])
-        history = {"A-USD": walk(4000, 1), "B-USD": walk(4000, 2)}
-        trades = replay(build_timeline(history, cfg), cfg, False).trades
+        cfg = Config(symbols=[f"{x}-USD" for x in "ABCDE"], **FREE)
+        history = {s: walk(4000, i) for i, s in enumerate(cfg.symbols)}
+        trades = replay(build_timeline(history, cfg), cfg, False)[0].trades
         self.assertGreater(len(trades), 50)
-        daily = {}
+        seen = set()
         for t in trades:
             self.assertGreaterEqual(t.pnl, -35.01)
-            day = (t.closed_ts - 1) // 86400
-            self.assertEqual(day, t.opened_ts // 86400)
-            daily[day] = daily.get(day, 0) + t.pnl
-        self.assertGreaterEqual(min(daily.values()), -70.02)
+            self.assertEqual((t.closed_ts - 1) // 86400, t.opened_ts // 86400)
+            key = (t.symbol, t.opened_ts // 86400)
+            self.assertNotIn(key, seen)
+            seen.add(key)
 
 
 class StrategyTests(unittest.TestCase):
+    def test_levels_match_rule_written_out_plainly(self):
+        cfg, bars = Config(), walk(24 * 40, 3)
+        result = signals(bars, cfg)
+        found = 0
+        for i in range(len(bars)):
+            days = [bars[d : d + 24] for d in range(0, (i + 1) // 24 * 24, 24)]
+            if len(days) < 20:
+                self.assertIsNone(result[i])
+                continue
+            closes = [d[-1].close for d in days[-20:]]
+            recent = bars[i - 19 : i + 1]
+            if closes[-1] > sum(closes) / 20:
+                want = Signal(
+                    1, max(b.high for b in days[-1]), min(b.low for b in recent)
+                )
+            else:
+                want = Signal(
+                    -1, min(b.low for b in days[-1]), max(b.high for b in recent)
+                )
+            self.assertEqual(result[i], want)
+            found += 1
+        self.assertGreater(found, 400)
+
     def test_future_bars_do_not_change_signals(self):
-        cfg = Config()
-        bars = walk(600, 3)
-        for i in range(0, 600, 7):
-            self.assertEqual(signal_at(bars, i, cfg), signal_at(bars[: i + 1], i, cfg))
+        cfg, bars = Config(), walk(700, 5)
+        full = signals(bars, cfg)
+        for cut in range(480, 700, 13):
+            self.assertEqual(signals(bars[:cut], cfg), full[:cut])
+
+
+class NewsTests(unittest.TestCase):
+    def test_classification(self):
+        def row(country, title, impact="High"):
+            date = "2026-12-23T08:30:00-05:00"
+            return {"country": country, "title": title, "impact": impact, "date": date}
+
+        events = parse(
+            [
+                row("USD", "CPI m/m"),
+                row("USD", "FOMC Statement"),
+                row("EUR", "ECB Press Conference"),
+                row("EUR", "German CPI"),
+                row("USD", "Pending Home Sales", "Medium"),
+            ]
+        )
+        self.assertEqual([e.gold_only for e in events], [False, True, True])
+
+    def test_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            calendar = Calendar(Config(), Path(folder) / "news.json")
+        at = DAY0 + 13 * HOUR + 1800  # 13:30
+        calendar.events = [Event(at, "CPI", False)]
+        hours = [h for h in range(24) if calendar.blocks("X-USD", DAY0 + h * HOUR)]
+        self.assertEqual(hours, [13])
+        calendar.events = [Event(DAY0 + 14 * HOUR, "Fed", True)]
+        hours = [h for h in range(24) if calendar.blocks("PAXG-USD", DAY0 + h * HOUR)]
+        self.assertEqual(hours, [13])
+        self.assertFalse(calendar.blocks("X-USD", DAY0 + 13 * HOUR))
 
 
 class PaperTests(unittest.TestCase):
-    def test_restart_matches_uninterrupted_run(self):
-        now = int(time.time()) // HOUR * HOUR
+    def test_live_polling_and_restarts_match_backtest(self):
+        """Polling mid-hour with restarts must trade exactly like one replay."""
         cfg = Config(symbols=["A-USD"])
-        bars = walk(700, 4, end=now)
+        bars = walk(24 * 60, 4)
+        first = 24 * 30
 
-        def run(cuts):
-            with tempfile.TemporaryDirectory() as folder:
-                for cut in cuts:
-                    trader = PaperTrader(cfg, Path(folder))
-                    with (
-                        patch(f"{__package__}.paper.kraken_recent") as feed,
-                        patch("builtins.print"),
-                    ):
-                        feed.return_value = bars[:cut]
-                        trader.poll()
-                return json.loads((Path(folder) / "paper_state.json").read_text())
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch(f"{__package__}.paper.kraken_bars") as feed,
+            patch.object(Calendar, "refresh"),
+            patch("builtins.print"),
+        ):
+            for i in range(first, len(bars)):
+                trader = PaperTrader(cfg, Path(folder))
+                b = bars[i]
+                # Mid-hour the forming bar shows only its open so far.
+                partial = Bar(b.ts, b.open, b.open, b.open, b.open)
+                for forming, minute in ((partial, 1), (b, 59)):
+                    feed.return_value = [*bars[max(0, i - 719) : i], forming]
+                    trader.poll(b.ts + minute * 60)
+            saved = json.loads((Path(folder) / "paper_state.json").read_text())
 
-        whole = run([150, 700])
-        self.assertGreater(len(whole["account"]["trades"]), 3)
-        self.assertEqual(whole, run([150, *range(151, 701, 3), 700]))
+        engine = Engine(cfg)
+        levels = signals(bars, cfg)
+        for i in range(first - 1, len(bars) - 1):
+            engine.step(bars[i].ts, {"A-USD": bars[i]}, {"A-USD": levels[i]})
+        expected = engine.state.to_dict()["trades"]
+        self.assertGreater(len(expected), 5)
+        self.assertEqual(saved["account"]["trades"], expected)
+
+    def test_changed_settings_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            PaperTrader(Config(), Path(folder)).save()
+            with self.assertRaises(SystemExit):
+                PaperTrader(Config(risk_per_trade=50), Path(folder))
 
 
 if __name__ == "__main__":

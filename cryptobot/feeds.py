@@ -1,11 +1,17 @@
-"""Public market data. No account or API key is involved."""
+"""Public hourly market data. No account or API key is involved."""
 
+import csv
+import io
 import json
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from dataclasses import astuple, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+
+HOUR = 3600
 
 
 @dataclass(frozen=True)
@@ -17,68 +23,62 @@ class Bar:
     close: float
 
 
-def _get(url: str):
+def fetch(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "cryptobot"})
-    for attempt in range(5):
+    attempt = 0
+    while True:
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
-                return json.load(response)
+                return response.read()
         except urllib.error.HTTPError as error:
-            if error.code != 429 and error.code < 500:
+            if attempt == 3 or (error.code != 429 and error.code < 500):
                 raise
-            if attempt == 4:
-                raise
-        except (OSError, ValueError):
-            if attempt == 4:
+        except OSError:
+            if attempt == 3:
                 raise
         time.sleep(2**attempt)
+        attempt += 1
 
 
-def kraken_recent(symbol: str, interval_minutes: int) -> list[Bar]:
-    """The latest ~720 closed bars."""
+def kraken_bars(symbol: str) -> list[Bar]:
+    """The latest ~720 hourly bars. The last one is still forming."""
     base, quote = symbol.split("-")
-    pair = {"BTC": "XBT"}.get(base, base) + quote
-    data = _get(
-        f"https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval_minutes}"
+    pair = {"BTC": "XBT", "DOGE": "XDG"}.get(base, base) + quote
+    data = json.loads(
+        fetch(f"https://api.kraken.com/0/public/OHLC?pair={pair}&interval=60")
     )
     if data["error"]:
         raise RuntimeError(f"Kraken rejected {symbol}: {data['error']}")
     rows = next(value for key, value in data["result"].items() if key != "last")
-    now = time.time()
-    return [
-        Bar(int(r[0]), *(float(x) for x in r[1:5]))
-        for r in rows
-        if r[0] + interval_minutes * 60 <= now  # the last row is still forming
-    ]
+    return [Bar(int(r[0]), *(float(x) for x in r[1:5])) for r in rows]
 
 
-def coinbase_history(
-    symbol: str, interval_minutes: int, days: int, cache_dir: Path
-) -> list[Bar]:
-    """Long history for backtests, cached per symbol, range and end date."""
-    step = interval_minutes * 60
-    end = int(time.time()) // 86400 * 86400
-    start = end - days * 86400
-    cache = cache_dir / f"{symbol}-{interval_minutes}m-{days}d-{end}.json"
+def last_full_months(count: int) -> list[str]:
+    today = datetime.now(timezone.utc)
+    index = today.year * 12 + today.month - 1
+    return [f"{i // 12}-{i % 12 + 1:02d}" for i in range(index - count, index)]
+
+
+def binance_month(symbol: str, month: str, cache_dir: Path) -> list[Bar]:
+    """One month from Binance's public archive, cached on disk."""
+    cache = cache_dir / f"{symbol}-{month}.json"
     if cache.exists():
         return [Bar(*row) for row in json.loads(cache.read_text())]
-
-    bars: dict[int, Bar] = {}
-    cursor = start
-    while cursor < end:
-        stop = min(cursor + 299 * step, end)
-        rows = _get(
-            f"https://api.exchange.coinbase.com/products/{symbol}/candles"
-            f"?granularity={step}&start={cursor}&end={stop}"
-        )
-        for ts, low, high, open_, close, _volume in rows:
-            if start <= ts < end:
-                bars[ts] = Bar(ts, float(open_), float(high), float(low), float(close))
-        cursor = stop + step
-        time.sleep(0.12)
-    result = [bars[ts] for ts in sorted(bars)]
-    if not result:
-        raise RuntimeError(f"No history for {symbol}")
+    pair = symbol.split("-")[0] + "USDT"
+    raw = fetch(
+        "https://data.binance.vision/data/spot/monthly/klines/"
+        f"{pair}/1h/{pair}-1h-{month}.zip"
+    )
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        text = archive.read(archive.namelist()[0]).decode()
+    bars = []
+    for row in csv.reader(io.StringIO(text)):
+        if not row[0].isdigit():
+            continue
+        stamp = int(row[0])
+        # The archive switched from milliseconds to microseconds in 2025.
+        ts = stamp // (1_000_000 if stamp > 10**14 else 1000)
+        bars.append(Bar(ts, *(float(x) for x in row[1:5])))
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps([astuple(bar) for bar in result]))
-    return result
+    cache.write_text(json.dumps([astuple(bar) for bar in bars]))
+    return bars

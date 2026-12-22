@@ -10,25 +10,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Config
-from .engine import Engine, Order, State, Trade
-from .feeds import kraken_recent
-from .strategy import signal_at
+from .engine import Engine, Position, State, Trade
+from .feeds import HOUR, Bar, kraken_bars
+from .news import Calendar
+from .strategy import signals
 
 
-def ticket(order: Order, cfg: Config, risk: float) -> str:
-    def price(value: float) -> str:
-        return f"{value:.6g}"
-
-    distance = abs(order.ref_price - order.stop)
-    return (
-        f"{'BUY / LONG' if order.side == 1 else 'SELL / SHORT'} {order.symbol}\n"
-        f"  quantity     {order.qty:.6g}\n"
-        f"  entry near   {price(order.ref_price)}\n"
-        f"  stop loss    {price(order.stop)} ({distance / order.ref_price:.2%} away)\n"
-        f"  take profit  {price(order.target)}\n"
-        f"  loss at stop ${risk:.2f} incl. costs\n"
-        f"  close by the end of the day ({cfg.day_timezone})"
-    )
+def ticket(pos: Position, cfg: Config, price_now: float, news_known: bool) -> str:
+    distance = abs(pos.entry - pos.stop)
+    lines = [
+        f"{'BUY / LONG' if pos.side == 1 else 'SELL / SHORT'} {pos.symbol}",
+        f"  quantity     {pos.qty:.6g}",
+        f"  entry        {pos.entry:.6g} (price now {price_now:.6g})",
+        f"  stop loss    {pos.stop:.6g} ({distance / pos.entry:.2%} away)",
+        f"  take profit  {pos.target:.6g}",
+        f"  loss at stop ${pos.qty * distance:.2f} plus costs",
+        f"  close by the end of the day ({cfg.day_timezone})",
+    ]
+    if not news_known:
+        lines.append("  NEWS CALENDAR UNAVAILABLE: check for releases yourself")
+    return "\n".join(lines)
 
 
 def notify(text: str, cfg: Config) -> None:
@@ -47,17 +48,28 @@ class PaperTrader:
         self.cfg = cfg
         self.data_dir = data_dir
         self.path = data_dir / "paper_state.json"
+        self.settings = {k: v for k, v in asdict(cfg).items() if k != "notify_url"}
         self.last_ts = 0
         state = None
         if self.path.exists():
             saved = json.loads(self.path.read_text())
+            if saved.get("settings") != self.settings:
+                raise SystemExit(
+                    f"{self.path} was made with different settings or an older "
+                    "version. Move it away to start a new paper account."
+                )
             self.last_ts = saved["last_ts"]
             state = State.from_dict(saved["account"])
-        self.engine = Engine(cfg, state)
+        self.calendar = Calendar(cfg, data_dir / "news.json")
+        self.engine = Engine(cfg, state, blocked=self.calendar.blocks)
 
     def save(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        payload = {"last_ts": self.last_ts, "account": self.engine.state.to_dict()}
+        payload = {
+            "settings": self.settings,
+            "last_ts": self.last_ts,
+            "account": self.engine.state.to_dict(),
+        }
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, indent=1))
         os.replace(temporary, self.path)
@@ -66,68 +78,96 @@ class PaperTrader:
             writer.writeheader()
             writer.writerows(asdict(t) for t in self.engine.state.trades)
 
-    def poll(self) -> None:
-        """Process every bar that closed since the last poll."""
-        cfg, state = self.cfg, self.engine.state
-        step = cfg.interval_minutes * 60
-        history = {s: kraken_recent(s, cfg.interval_minutes) for s in cfg.symbols}
-        index = {
-            s: {bar.ts: i for i, bar in enumerate(bars)} for s, bars in history.items()
-        }
-        times = sorted({ts for lookup in index.values() for ts in lookup})
-        if not self.last_ts:
-            # First run: earlier bars are warm-up only, never traded.
-            self.last_ts = times[-2]
-        elif times[0] > self.last_ts + step:
-            print("Warning: offline too long, some bars were never seen.", flush=True)
+    def _announce(
+        self, symbol: str, attempt: Position | str | None, price: float, live: bool
+    ) -> None:
+        if isinstance(attempt, Position):
+            text = ticket(attempt, self.cfg, price, self.calendar.available)
+            if not live:
+                text = f"MISSED (seen after the hour closed), skip: {text}"
+            notify(text, self.cfg)
+        elif attempt:
+            print(f"{symbol} reached its level, no trade: {attempt}", flush=True)
 
-        for ts in (t for t in times if t > self.last_ts):
-            present = {s: lookup[ts] for s, lookup in index.items() if ts in lookup}
-            bars = {s: history[s][i] for s, i in present.items()}
-            signals = {s: signal_at(history[s], i, cfg) for s, i in present.items()}
-            closed = len(state.trades)
-            had_outcome = state.outcome
-            fresh = time.time() - (ts + step) < step / 2
-            orders = self.engine.step(ts, bars, signals)
+    def poll(self, now: float) -> None:
+        """Process newly closed hours, then check the hour in progress."""
+        self.calendar.refresh()
+        history: dict[str, list[Bar]] = {}
+        forming: dict[str, Bar] = {}
+        for symbol in self.cfg.symbols:
+            bars = kraken_bars(symbol)
+            history[symbol] = [b for b in bars if b.ts + HOUR <= now]
+            if bars[-1].ts <= now < bars[-1].ts + HOUR:
+                forming[symbol] = bars[-1]
+        self._closed_hours(history)
+        for symbol, bar in forming.items():
+            attempt = self.engine.try_enter(symbol, bar)
+            self._announce(symbol, attempt, bar.close, live=True)
+        self.save()
+
+    def _closed_hours(self, history: dict[str, list[Bar]]) -> None:
+        state = self.engine.state
+        times = sorted({b.ts for bars in history.values() for b in bars})
+        if not self.last_ts:
+            # First run: earlier hours are warm-up only, never traded.
+            self.last_ts = times[-2]
+        if times[-1] <= self.last_ts:
+            return
+        if times[0] > self.last_ts + HOUR:
+            print("Warning: offline too long, some hours were never seen.", flush=True)
+        rows: dict[int, tuple[dict, dict]] = {}
+        for symbol, bars in history.items():
+            for bar, signal in zip(bars, signals(bars, self.cfg), strict=True):
+                if bar.ts > self.last_ts:
+                    row = rows.setdefault(bar.ts, ({}, {}))
+                    row[0][symbol] = bar
+                    row[1][symbol] = signal
+        for ts in sorted(rows):
+            closed, outcome = len(state.trades), state.outcome
+            bars_now = rows[ts][0]
+            for symbol, attempt in self.engine.step(ts, *rows[ts]).items():
+                self._announce(symbol, attempt, bars_now[symbol].close, live=False)
             for t in state.trades[closed:]:
                 notify(
                     f"CLOSED {t.symbol} {t.side} at {t.exit:.6g} ({t.reason}): "
                     f"${t.pnl:+.2f}, balance ${state.balance:.2f}",
-                    cfg,
+                    self.cfg,
                 )
-            for order in orders:
-                risk = order.qty * self.engine._loss_per_unit(
-                    order.side, order.ref_price, order.stop
-                )
-                text = ticket(order, cfg, risk)
-                notify(text if fresh else f"MISSED while offline, skip: {text}", cfg)
-            if state.outcome and not had_outcome:
-                notify(f"Account {state.outcome} reached. No further trades.", cfg)
+            if state.outcome and not outcome:
+                notify(f"Account finished: {state.outcome}. No more trades.", self.cfg)
             self.last_ts = ts
             self.save()
-        self.save()
 
     def status(self) -> str:
         state = self.engine.state
-        return (
-            f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC | balance ${state.balance:.2f} | "
-            f"{len(state.positions)} open, {len(state.orders)} pending, "
-            f"{len(state.trades)} closed | at risk ${self.engine.open_risk():.2f}"
-        )
+        lines = [
+            (
+                f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC | "
+                f"balance ${state.balance:.2f} | {len(state.positions)} open, "
+                f"{len(state.trades)} closed | at risk ${self.engine.open_risk():.2f}"
+            )
+        ]
+        lines += [
+            f"  watching {symbol}: {'long above' if s.side == 1 else 'short below'} "
+            f"{s.level:.6g}, stop {s.stop:.6g}"
+            for symbol, s in state.signals.items()
+            if symbol not in state.positions
+        ]
+        return "\n".join(lines)
 
     def run(self, once: bool) -> None:
-        step = self.cfg.interval_minutes * 60
+        shown = -1
         while True:
             try:
-                self.poll()
-                print(self.status(), flush=True)
+                self.poll(time.time())
+                if self.last_ts != shown:
+                    print(self.status(), flush=True)
+                    shown = self.last_ts
             except (OSError, RuntimeError, ValueError) as error:
-                # Unprocessed bars are picked up by the next poll.
+                # Unprocessed hours are picked up by the next poll.
                 print(f"Poll failed: {error}", flush=True)
                 if once:
                     raise SystemExit(1) from error
-                time.sleep(60)
-                continue
             if once:
                 return
-            time.sleep(step - time.time() % step + 10)
+            time.sleep(60)
