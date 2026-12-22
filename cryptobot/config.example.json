@@ -1,7 +1,7 @@
 {
-  "symbols": ["BTC-USD", "BNB-USD", "DOGE-USD", "TRX-USD", "SUI-USD", "PAXG-USD"],
+  "symbols": ["BTC-USD", "BNB-USD", "DOGE-USD", "TRX-USD", "SUI-USD"],
   "risk_per_trade": 35,
-  "max_open_risk": 105,
+  "max_open_risk": 70,
   "day_timezone": "UTC",
   "notify_url": ""
 }

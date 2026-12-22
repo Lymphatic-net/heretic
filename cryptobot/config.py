@@ -14,10 +14,9 @@ class Config:
             "DOGE-USD",
             "TRX-USD",
             "SUI-USD",
-            "PAXG-USD",
         ]
     )
-    # Symbols that follow the gold rules (PAXG is a gold-backed token)
+    # Symbols that follow the gold rules if added above (PAXG is a gold token)
     gold_symbols: list[str] = field(default_factory=lambda: ["PAXG-USD"])
 
     # Account
@@ -32,7 +31,7 @@ class Config:
     # Risk rules
     risk_per_trade: float = 35.0  # price risk; costs come on top
     reward_ratio: float = 2.0
-    max_open_risk: float = 105.0
+    max_open_risk: float = 70.0
     max_losses_per_day: int = 2
     max_entries_per_symbol: int = 1  # per day; 0 = no limit
 

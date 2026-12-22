@@ -31,16 +31,19 @@ a new paper account.
   hourly candles.
 - **Size and target:** $35 / stop distance, target at twice the stop distance.
   Costs come on top of the $35.
-- **Skip** if the stop is closer than 0.7% (coins) or 0.42% (gold).
-- **News:** no entry in the 30 minutes before high-impact US data; for gold also
-  before Fed and ECB events. The bot works in whole hours, so the entire hour
-  containing that window is skipped.
-- **Gold:** entries only from 6 AM to 2 PM Phoenix time.
-- **Limits:** at most $105 at risk at once, no new trades after two losses in a
+- **Skip** if the stop is closer than 0.7% to the entry.
+- **News:** no entry in the 30 minutes before high-impact US data. The bot works
+  in whole hours, so the entire hour containing that window is skipped.
+- **Limits:** at most $70 at risk at once, no new trades after two losses in a
   day, everything closed by day's end.
 
 Added by the bot: one entry per symbol per day, and no entry whose stop could
 reach the daily or overall loss limit.
+
+Coins traded: BTC, BNB, DOGE, TRX and SUI. Gold is off by default because it lost
+money in backtests. Adding `PAXG-USD` (a gold token, which can differ from other
+gold prices) to `symbols` turns it on with its own rules: entries only from 6 AM
+to 2 PM Phoenix time, a 0.42% minimum stop, and no entry before Fed or ECB events.
 
 ## Settings
 
@@ -55,17 +58,17 @@ Backtest from December 2023 to November 2026, 0.02% fee per side:
 
 | Slippage per side | Net result |
 |---|---|
-| 0% | +$6,177 |
-| 0.05% (default) | +$1,774 |
-| 0.10% | -$2,610 |
+| 0% | +$4,535 |
+| 0.05% (default) | +$1,560 |
+| 0.10% | -$1,367 |
 
-Break-even is near 0.07%, so compare real fills with ticket prices.
+Break-even is between 0.07% and 0.08%, so compare real fills with ticket prices.
 
 ## Limits of the simulation
 
 - The news rule is not applied in backtests; there is no historical calendar.
-- `PAXG-USD` (a gold token) stands in for gold. Prices differ from other gold
-  markets, so check ticket levels against your own chart.
+- Tickets use Kraken spot prices. Other markets differ slightly, so check levels
+  against your own chart.
 - Funding fees are not modelled, and fees and slippage are estimates.
 - When one bar touches both stop and target, the stop is assumed to come first.
 - A good backtest does not mean future profit.

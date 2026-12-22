@@ -122,14 +122,14 @@ class EngineTests(unittest.TestCase):
         step(engine, bar(1, 99, 101, 97, 99), LONG)
         self.assertEqual(step(engine, bar(2, 99, 101, 99, 99)), "already traded today")
 
-    def test_three_trades_open_at_most(self):
+    def test_two_trades_open_at_most(self):
         engine = Engine(Config(**FREE))
-        names = [f"{x}-USD" for x in "ABCD"]
+        names = [f"{x}-USD" for x in "ABC"]
         engine.step(DAY0, dict.fromkeys(names, flat(0)), dict.fromkeys(names, LONG))
         b = bar(1, 99, 101, 99, 100)
         results = engine.step(b.ts, dict.fromkeys(names, b), {})
-        self.assertEqual(results["D-USD"], "open risk cap")
-        self.assertAlmostEqual(engine.open_risk(), 105)
+        self.assertEqual(results["C-USD"], "open risk cap")
+        self.assertAlmostEqual(engine.open_risk(), 70)
 
     def test_loss_limit_blocks_entry(self):
         engine = Engine(Config(**FREE), State(balance=4734))
